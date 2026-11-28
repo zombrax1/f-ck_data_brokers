@@ -9,6 +9,7 @@ One file. No dependencies. Everything stays on your computer.
     python fuck_data_brokers.py          manual mode: a menu, no AI needed
     python fuck_data_brokers.py mcp      let your AI drive it over MCP
     python fuck_data_brokers.py auto     the whole routine in one go; schedule it
+    python fuck_data_brokers.py gui      the same, as a page in your browser
     python fuck_data_brokers.py --help   every command
 
 What it does:
@@ -27,6 +28,7 @@ import email
 import email.policy
 import getpass
 import html
+import http.server
 import imaplib
 import io
 import json
@@ -36,10 +38,12 @@ import secrets
 import smtplib
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -1114,6 +1118,548 @@ def mcp_serve():
             print(json.dumps(answer), flush=True)
 
 
+# ---------------------------------------------------------------- a page in your browser, for people who would rather click
+
+# Everything the page can do is a tool the AI already has, except sending and reading the mailbox: those take the
+# app password, which the page hands over for that one request and which is never saved.
+GUI_TOOLS = {'fdb_status', 'fdb_setup', 'fdb_import_brokers', 'fdb_add_broker', 'fdb_find_brokers', 'fdb_skip_brokers', 'fdb_write_letters', 'fdb_forms', 'fdb_form_demands_id',
+             'fdb_mark_sent', 'fdb_read_reply', 'fdb_routine', 'fdb_teach', 'fdb_more', 'fdb_apps', 'fdb_chase'}
+GUI_LIMIT = 1 << 20  # a pasted reply is a few kilobytes; nothing the page sends comes near this
+
+
+def overview(state):
+    """Everything the page shows, in one go: who you are, every request and where it stands, and what waits on you."""
+    profile, brokers = state.get('profile') or None, state['brokers']
+    rows = []
+    for request in sorted(state['requests'].values(), key=lambda r: (-(r['sent_at'] or now() + DAY), brokers.get(r['broker'], {}).get('name', '').lower())):
+        broker = brokers.get(request['broker'], {})
+        rows.append({'ref': request['ref'], 'broker': broker.get('name', request['broker']), 'email': broker.get('email', ''), 'state': request['state'], 'words': STATE_WORDS.get(request['state'], request['state']),
+                     'sent': day(request['sent_at']) if request['sent_at'] else '', 'due': day(request['due_at']) if request['due_at'] else '',
+                     'late': request['state'] in ('sent', 'acknowledged', 'answered') and bool(request['due_at']) and request['due_at'] < now(), 'log': request.get('log', [])})
+    to_send = []
+    for item in unsent(state):
+        link, paste = mail_link(item['to'], item['subject'], item['body'])
+        to_send.append(dict(item, mailto=link, paste=paste, gmail=gmail_link(item['to'], item['subject'], item['body'])))
+    forms = [{'ref': r['ref'], 'broker': brokers[r['broker']]['name'], 'url': form_url(brokers[r['broker']]), 'text': r['body']} for r in state['requests'].values() if form_waiting(r)]
+    return {'profile': profile, 'where': where(profile) if profile else '', 'places': [[key, label] for key, (label, _) in PLACES.items()], 'status': status(state),
+            'requests': rows, 'to_send': to_send, 'forms': forms, 'kinds': [k for k in MEANING if k != 'unclear'], 'smtp_ready': bool(profile and smtp_host(profile)),
+            'smtp_help': SMTP_HELP, 'password_set': bool(os.environ.get('FDB_SMTP_PASS')), 'folder': str(home())}
+
+
+def gui_call(name, args):
+    """One click on the page. The answer is what the page shows next."""
+    if name == 'overview':
+        return overview(load())
+    if name in ('send', 'inbox'):
+        password = str(args.get('password') or '') or None
+        if not password and not os.environ.get('FDB_SMTP_PASS'):
+            raise Oops('Type your app password first. It is used for this one go and never saved.')
+        state = load()
+        try:
+            return {'sent': send_all(state, int(args.get('limit') or 20), password)} if name == 'send' else {'replies': inbox(state, password)}
+        finally:
+            save(state)
+    if name in GUI_TOOLS:
+        return call_tool(name, args)
+    raise Oops('Unknown action: ' + str(name))
+
+
+class GuiHandler(http.server.BaseHTTPRequestHandler):
+    """Only this computer can reach the page, and only the browser tab this tool opened can use it: every request
+    must name this computer's own address (so another website cannot pose as it), and every action must carry the
+    key that is written into the page (which another website cannot read)."""
+    server_version, sys_version, timeout = 'fuck_data_brokers', '', 60
+
+    def log_message(self, *args):  # a reply you paste is nobody's business, not even the terminal's
+        pass
+
+    def answer(self, code, body, kind='application/json; charset=utf-8', extra=()):
+        data = body if isinstance(body, bytes) else body.encode('utf-8')
+        self.send_response(code)
+        for header, value in [('Content-Type', kind), ('Content-Length', str(len(data))), ('Cache-Control', 'no-store'), ('X-Content-Type-Options', 'nosniff'),
+                              ('Referrer-Policy', 'no-referrer'), ('X-Frame-Options', 'DENY'), ('Cross-Origin-Opener-Policy', 'same-origin'), ('Cross-Origin-Resource-Policy', 'same-origin')] + list(extra):
+            self.send_header(header, value)
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(data)
+
+    def ours(self):
+        return self.headers.get('Host', '') in self.server.hosts
+
+    def cookie(self):
+        found = re.search(r'(?:^|;\s*)' + re.escape(self.server.cookie) + r'=([A-Za-z0-9_-]+)', self.headers.get('Cookie', ''))
+        return found.group(1) if found else ''
+
+    def do_GET(self):
+        url = urllib.parse.urlsplit(self.path)
+        if not self.ours():
+            return self.answer(403, 'Wrong address.', 'text/plain; charset=utf-8')
+        if url.path != '/':
+            return self.answer(404, 'Nothing here.', 'text/plain; charset=utf-8')
+        given = urllib.parse.parse_qs(url.query).get('key', [''])[0]
+        if given and secrets.compare_digest(given, self.server.key):  # swap the key in the address for a cookie, so it does not sit in your history
+            return self.answer(303, '', 'text/plain', [('Location', '/'), ('Set-Cookie', self.server.cookie + '=' + self.server.key + '; Path=/; HttpOnly; SameSite=Strict')])
+        if not secrets.compare_digest(self.cookie(), self.server.key):
+            return self.answer(403, GUI_LOCKED, 'text/html; charset=utf-8')
+        nonce = secrets.token_urlsafe(16)
+        policy = ("default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'nonce-" + nonce + "'; connect-src 'self'; img-src 'self' data:; "
+                  "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        page = GUI_PAGE.replace('{{NONCE}}', nonce).replace('{{KEY}}', self.server.key).replace('{{VERSION}}', VERSION)
+        self.answer(200, page, 'text/html; charset=utf-8', [('Content-Security-Policy', policy)])
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        origin, size = self.headers.get('Origin'), self.headers.get('Content-Length', '')
+        if not self.ours() or origin is not None and origin not in ['http://' + host for host in self.server.hosts]:
+            return self.answer(403, json.dumps({'error': 'Only the page this tool opened can do that.'}))
+        if not secrets.compare_digest(self.headers.get('X-FDB-Key', ''), self.server.key) or not self.headers.get('Content-Type', '').startswith('application/json'):
+            return self.answer(403, json.dumps({'error': 'This page is out of date. Close it and open the link the tool printed.'}))
+        if not size.isdigit() or int(size) > GUI_LIMIT or not self.path.startswith('/api/'):
+            return self.answer(400, json.dumps({'error': 'That request was not understood.'}))
+        try:
+            args = json.loads(self.rfile.read(int(size)) or b'{}')
+            if not isinstance(args, dict):
+                raise ValueError
+        except ValueError:
+            return self.answer(400, json.dumps({'error': 'That request was not understood.'}))
+        try:
+            with self.server.lock:  # one thing at a time: every action reads and writes the same state file
+                out, code = gui_call(self.path[5:], args), 200
+        except Oops as problem:
+            out, code = {'error': str(problem)}, 400
+        except (OSError, smtplib.SMTPException) as problem:
+            out, code = {'error': explain(problem)}, 400
+        except Exception as problem:  # the page gets the reason, the server stays up
+            out, code = {'error': 'It failed: ' + (str(problem) or type(problem).__name__)}, 500
+        self.answer(code, json.dumps(out, ensure_ascii=False))
+
+
+def gui_server(port=0):
+    """The page's server, on this computer only. Port 0 lets the system pick a free one."""
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', int(port)), GuiHandler)
+    server.daemon_threads, server.lock, server.key = True, threading.Lock(), secrets.token_urlsafe(32)
+    server.hosts = {'127.0.0.1:' + str(server.server_port), 'localhost:' + str(server.server_port)}
+    server.cookie = 'fdb_' + str(server.server_port)
+    return server
+
+
+def gui(port=0, browser=True):
+    try:
+        server = gui_server(port)
+    except OSError as problem:
+        print('Could not start the page: ' + str(problem) + '. Try another --port.')
+        return 1
+    link = 'http://127.0.0.1:' + str(server.server_port) + '/?key=' + server.key
+    print(BANNER + '\nYour page is ready. It runs on this computer only; nothing goes anywhere else.\n\n  ' + link +
+          '\n\nIf it did not open by itself, copy that link into your browser. Keep this window open while you use it.\nPress Ctrl+C here when you are done.')
+    if browser:
+        webbrowser.open(link)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print('\nStopped. Everything is saved.')
+    finally:
+        server.server_close()
+    return 0
+
+
+GUI_LOCKED = ('<!doctype html><meta charset="utf-8"><title>Locked</title><body style="font:18px/1.5 system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem">'
+              '<h1>This page is locked</h1><p>Only the link the tool printed when it started opens it. Go back to the window where you ran '
+              '<code>python fuck_data_brokers.py gui</code> and open the link shown there. If you closed that window, run it again.</p>')
+
+
+GUI_PAGE = r'''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="fdb-key" content="{{KEY}}">
+<title>f*ck data brokers</title>
+<style nonce="{{NONCE}}">
+:root{--bg:#fafaf7;--card:#fff;--ink:#111;--soft:#5b5b5b;--line:#dcdcd5;--accent:#c4122f;--accent-ink:#fff;--good:#1d7a3e;--warn:#9a5b00;--tint:#f1f1ec;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#141414;--card:#1d1d1d;--ink:#f2f2ef;--soft:#a9a9a3;--line:#353532;--accent:#ff4a5f;--accent-ink:#140a0b;--good:#5bd08a;--warn:#f2b25c;--tint:#262624;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+header{padding:1.2rem 1rem .4rem;max-width:62rem;margin:0 auto}
+header h1{margin:0;font-size:1.6rem;letter-spacing:-.01em}
+header h1 span{color:var(--accent)}
+header p{margin:.2rem 0 0;color:var(--soft)}
+nav{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line)}
+nav div{max-width:62rem;margin:0 auto;padding:.4rem 1rem;display:flex;gap:.3rem;overflow-x:auto}
+nav button{flex:none;border:0;background:none;color:var(--soft);padding:.55rem .8rem;border-radius:.5rem;font:inherit;font-weight:600;cursor:pointer}
+nav button[aria-current=page]{background:var(--ink);color:var(--bg)}
+nav button .n{display:inline-block;min-width:1.4em;margin-left:.35em;padding:0 .35em;border-radius:1em;background:var(--accent);color:var(--accent-ink);font-size:.8em;text-align:center}
+main{max-width:62rem;margin:0 auto;padding:1rem}
+section.card{background:var(--card);border:1px solid var(--line);border-radius:.8rem;padding:1.1rem 1.2rem;margin:0 0 1rem}
+section.card h2{margin:0 0 .4rem;font-size:1.2rem}
+section.card h3{margin:1rem 0 .3rem;font-size:1rem}
+p{margin:.4rem 0}
+.soft{color:var(--soft)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(9.5rem,1fr));gap:.6rem;margin:.6rem 0}
+.stat{background:var(--tint);border-radius:.6rem;padding:.7rem .8rem}
+.stat b{display:block;font-size:1.6rem;line-height:1.1}
+.stat span{color:var(--soft);font-size:.9rem}
+button.act,a.act{display:inline-block;margin:.25rem .4rem .25rem 0;padding:.6rem 1rem;border-radius:.5rem;border:2px solid var(--ink);background:var(--card);color:var(--ink);font:inherit;font-weight:600;text-decoration:none;cursor:pointer}
+button.act.main,a.act.main{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+button.act.small,a.act.small{padding:.3rem .65rem;font-size:.9rem;border-width:1px}
+button.act:disabled{opacity:.5;cursor:wait}
+label{display:block;margin:.6rem 0 .2rem;font-weight:600}
+label small{font-weight:400;color:var(--soft)}
+input,select,textarea{width:100%;max-width:32rem;padding:.55rem .65rem;border:1px solid var(--line);border-radius:.4rem;background:var(--card);color:var(--ink);font:inherit}
+textarea{max-width:none;min-height:9rem}
+.row{display:flex;flex-wrap:wrap;gap:.6rem;align-items:end}
+.row > div{flex:1 1 12rem}
+.note{border-left:4px solid var(--ink);background:var(--tint);padding:.6rem .8rem;border-radius:0 .4rem .4rem 0;margin:.6rem 0;white-space:pre-wrap}
+.note.bad{border-color:var(--accent)}
+.note.good{border-color:var(--good)}
+pre{white-space:pre-wrap;background:var(--tint);padding:.8rem;border-radius:.4rem;font-size:.9rem;max-height:22rem;overflow:auto}
+.item{border-top:1px solid var(--line);padding:.8rem 0}
+.item:first-of-type{border-top:0}
+.item h3{margin:0 0 .2rem}
+.tag{display:inline-block;padding:.05rem .5rem;border-radius:1em;background:var(--tint);color:var(--soft);font-size:.8rem;font-weight:600;vertical-align:middle}
+.tag.late{background:var(--accent);color:var(--accent-ink)}
+.tag.ok{color:var(--good)}
+table{width:100%;border-collapse:collapse;font-size:.95rem}
+th,td{text-align:left;padding:.45rem .4rem;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--soft);font-weight:600;font-size:.85rem}
+td code,.ref{font-size:.8rem;color:var(--soft)}
+details summary{cursor:pointer;color:var(--soft)}
+.steps{counter-reset:s;padding:0;list-style:none}
+.steps li{counter-increment:s;position:relative;padding:.35rem 0 .35rem 2.2rem}
+.steps li::before{content:counter(s);position:absolute;left:0;top:.3rem;width:1.6rem;height:1.6rem;border-radius:50%;background:var(--ink);color:var(--bg);text-align:center;font-weight:700;font-size:.9rem;line-height:1.6rem}
+.steps li.done::before{content:"\2713";background:var(--good)}
+#toast{position:fixed;left:50%;bottom:1rem;transform:translateX(-50%);max-width:min(40rem,calc(100% - 2rem));background:var(--ink);color:var(--bg);padding:.7rem 1rem;border-radius:.6rem;display:none;z-index:9}
+#toast.bad{background:var(--accent);color:var(--accent-ink)}
+.hidden{display:none}
+@media (max-width:40rem){th.wide,td.wide{display:none}}
+</style>
+</head>
+<body>
+<header><h1>f<span>*</span>ck data brokers</h1><p>Make data brokers delete you. Everything here stays on this computer.</p></header>
+<nav><div id="tabs"></div></nav>
+<main id="main"><section class="card"><p>Loading...</p></section></main>
+<div id="toast" role="status" aria-live="polite"></div>
+<script nonce="{{NONCE}}">
+(function () {
+'use strict';
+var KEY = document.querySelector('meta[name="fdb-key"]').content;
+var O = null, TAB = 'home', results = {};
+var TABS = [['home', 'Start'], ['you', 'About you'], ['letters', 'Letters'], ['replies', 'Replies'], ['forms', 'Web forms'], ['brokers', 'Brokers'], ['all', 'Every request']];
+try { TAB = sessionStorage.getItem('fdb-tab') || TAB; } catch (e) {}
+
+// Every piece of text goes in as text, never as HTML: broker names come from public registries and replies from brokers.
+function h(tag, attrs) {
+  var el = document.createElement(tag);
+  Object.keys(attrs || {}).forEach(function (k) {
+    var v = attrs[k];
+    if (v === null || v === undefined || v === false) return;
+    if (k === 'on') Object.keys(v).forEach(function (ev) { el.addEventListener(ev, v[ev]); });
+    else if (k === 'class') el.className = v;
+    else el.setAttribute(k, v === true ? '' : String(v));
+  });
+  for (var i = 2; i < arguments.length; i++) add(el, arguments[i]);
+  return el;
+}
+function add(el, c) {
+  if (c === null || c === undefined || c === false) return;
+  if (Array.isArray(c)) c.forEach(function (x) { add(el, x); });
+  else el.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
+}
+function safeUrl(u) { return /^(https?:|mailto:)/i.test(String(u || '')) ? String(u) : ''; }
+// Web addresses in the tool's own advice become links; anything else stays plain text.
+function linkify(text) {
+  return String(text).split(/(https?:\/\/[^\s)]+[^\s).,;])/).map(function (part, i) {
+    return i % 2 ? h('a', {href: part, target: '_blank', rel: 'noopener noreferrer'}, part) : part;
+  });
+}
+
+function toast(text, bad) {
+  var t = document.getElementById('toast');
+  t.textContent = text; t.className = bad ? 'bad' : ''; t.style.display = 'block';
+  clearTimeout(toast.timer); toast.timer = setTimeout(function () { t.style.display = 'none'; }, bad ? 9000 : 4000);
+}
+
+function api(name, args) {
+  return fetch('/api/' + name, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-FDB-Key': KEY}, body: JSON.stringify(args || {}), cache: 'no-store'})
+    .then(function (r) { return r.json().catch(function () { return {error: 'The tool sent back something unexpected.'}; }).then(function (d) { if (!r.ok) throw new Error(d.error || 'It failed.'); return d; }); },
+          function () { throw new Error('The tool is not running. Start it again with: python fuck_data_brokers.py gui'); });
+}
+function refresh() { return api('overview').then(function (d) { O = d; render(); }, function (e) { toast(e.message, true); }); }
+
+// A button that runs an action, shows it is busy, and refreshes everything afterwards.
+function action(label, cls, run, after) {
+  var b = h('button', {class: 'act ' + (cls || ''), type: 'button'}, label);
+  b.addEventListener('click', function () {
+    b.disabled = true; var was = b.textContent; b.textContent = 'Working...';
+    Promise.resolve().then(run).then(function (out) { return refresh().then(function () { if (after) after(out); }); })
+      .catch(function (e) { toast(e.message, true); })
+      .then(function () { b.disabled = false; b.textContent = was; });
+  });
+  return b;
+}
+function copyButton(label, value) {
+  var b = h('button', {class: 'act small', type: 'button'}, label);
+  b.addEventListener('click', function () {
+    function done() { b.textContent = 'Copied'; setTimeout(function () { b.textContent = label; }, 1500); }
+    function old() {
+      var t = h('textarea', {readonly: true}); t.value = value; t.style.position = 'fixed'; t.style.opacity = '0'; document.body.appendChild(t); t.select();
+      var ok = false; try { ok = document.execCommand('copy'); } catch (x) {} document.body.removeChild(t);
+      if (ok) done(); else toast('Could not copy. Select the text by hand.', true);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(value).then(done, old); else old();
+  });
+  return b;
+}
+function field(id, label, value, attrs) {
+  return h('div', null, h('label', {for: id}, label), h('input', Object.assign({id: id, value: value || ''}, attrs || {})));
+}
+function val(id) { var el = document.getElementById(id); return el ? el.value.trim() : ''; }
+function card(title, intro) { var c = h('section', {class: 'card'}, title ? h('h2', null, title) : null); if (intro) add(c, h('p', {class: 'soft'}, intro)); for (var i = 2; i < arguments.length; i++) add(c, arguments[i]); return c; }
+function note(text, kind) { return h('div', {class: 'note ' + (kind || '')}, linkify(text)); }
+function go(tab) { TAB = tab; try { sessionStorage.setItem('fdb-tab', tab); } catch (e) {} render(); window.scrollTo(0, 0); }
+function needYou() { return O.profile ? null : card('First, tell it who you are', 'Letters are written in your name, so it needs that before anything else.', action('Go to About you', 'main', function () { go('you'); })); }
+
+function renderTabs() {
+  var counts = {letters: O.to_send.length, forms: O.forms.length};
+  var nav = document.getElementById('tabs'); nav.textContent = '';
+  TABS.forEach(function (t) {
+    nav.appendChild(h('button', {type: 'button', 'aria-current': t[0] === TAB ? 'page' : null, on: {click: function () { go(t[0]); }}}, t[1], counts[t[0]] ? h('span', {class: 'n'}, counts[t[0]]) : null));
+  });
+}
+
+var VIEWS = {};
+
+VIEWS.home = function () {
+  var s = O.status, by = s.by_state || {};
+  function n(words) { return by[words] || 0; }
+  var steps = [
+    [!!O.profile, 'Tell it who you are', 'you'],
+    [s.brokers_known > 0, 'Get the list of data brokers', 'letters'],
+    [s.requests > 0, 'Write the deletion letters', 'letters'],
+    [s.requests > 0 && !O.to_send.length, 'Send them', 'letters'],
+    [false, 'When a broker answers, check your replies', 'replies'],
+    [false, 'Now and then, chase the quiet ones', 'home']
+  ];
+  var next = steps.filter(function (x) { return !x[0]; })[0];
+  return [
+    card(O.profile ? 'Hello, ' + O.profile.name.split(' ')[0] : 'Welcome', 'Data brokers are companies that collect and sell details about people. This page writes them legal letters asking them to delete you, keeps track of what they answer, and chases the ones that stall.',
+      h('div', {class: 'stats'},
+        [[s.brokers_known, 'brokers on the list'], [s.requests, 'requests made'], [O.to_send.length, 'emails waiting to be sent'], [O.forms.length, 'web forms waiting for you'],
+         [n('they say deleted') + n('they hold nothing'), 'say deleted or hold nothing'], [s.overdue, 'past their deadline']].map(function (x) { return h('div', {class: 'stat'}, h('b', null, x[0]), h('span', null, x[1])); })),
+      h('h3', null, 'What to do'),
+      h('ol', {class: 'steps'}, steps.map(function (x) { return h('li', {class: x[0] ? 'done' : ''}, h('a', {href: '#', on: {click: function (e) { e.preventDefault(); go(x[2]); }}}, x[1])); })),
+      next && O.profile ? h('p', null, 'Next: ', h('strong', null, next[1]), '.') : null,
+      h('p', {class: 'soft'}, s.note)),
+    card('Do the routine', 'One button for everything that needs no decision: refresh the broker list, write the next 20 letters, find the web-form brokers, and write reminders for brokers that are late. It never writes to the same broker twice. It sends nothing.',
+      O.profile ? action('Do the routine now', 'main', function () { return api('fdb_routine', {limit: 20}); }, function (d) {
+        results.routine = 'New brokers on the list: ' + d.new_brokers + '\nLetters written: ' + d.letters_written + '\nReminders written: ' + d.reminders_written + '\nWaiting for you to send: ' + d.waiting_to_send +
+          '\nWeb forms waiting for you: ' + d.forms_waiting + (d.complaints_ready ? '\nBrokers to complain about: ' + d.complaints_ready + ' (press Chase below)' : '') + (d.notes.length ? '\n\n' + d.notes.join('\n') : '');
+        render();
+      }) : h('p', null, 'Tell it who you are first.'),
+      results.routine ? note(results.routine, 'good') : null),
+    card('Chase the quiet ones', 'Brokers that miss their deadline get one reminder. Brokers that refuse twice or never answer can be reported to a regulator; this tells you where and what to include.',
+      O.profile ? action('Chase now', '', function () { return api('fdb_chase'); }, function (d) { results.chase = d; render(); }) : null,
+      results.chase ? [
+        note(results.chase.reminders.length ? results.chase.reminders.length + ' reminders written. They are on the Letters tab, ready to send.' : 'Nobody to chase today. Come back when they are late. They will be late.', 'good'),
+        results.chase.complaints.map(function (c) { return h('div', {class: 'item'}, h('h3', null, c.broker), h('p', null, 'They ' + c.why + '. Complain to ' + c.regulator + '.'), h('p', null, linkify(c.how)), h('p', {class: 'soft'}, 'Include: ' + c.include)); })
+      ] : null),
+    O.profile ? card('More you can do for free', 'Official free steps beyond data brokers, for where you live.',
+      action('Show me', '', function () { return api('fdb_more'); }, function (d) { results.more = d.steps.length ? d.steps : ['Nothing checked for where you live yet. The letters are still yours to send.']; render(); }),
+      (results.more || []).map(function (t) { return note(t); })) : null
+  ];
+};
+
+VIEWS.you = function () {
+  var p = O.profile || {};
+  var place = h('select', {id: 'f-place'}, O.places.map(function (x) { return h('option', {value: x[0], selected: x[0] === (p.place || 'other') ? true : null}, x[1]); }));
+  return card('Who are we deleting?', 'This stays on this computer. Brokers get your name, email and city, and nothing else: no street address, no birthday, no ID.',
+    field('f-name', 'Full legal name', p.name, {autocomplete: 'name'}),
+    field('f-email', 'Your email address', p.email, {type: 'email', autocomplete: 'email'}),
+    h('p', {class: 'soft'}, 'Brokers reply to this address, and letters are sent from it. A separate free address just for this keeps their replies out of your real inbox.'),
+    field('f-email2', 'Another email brokers may have (optional)', p.email2, {type: 'email'}),
+    h('div', {class: 'row'}, field('f-city', 'City', p.city), field('f-region', 'State or province', p.region), field('f-country', 'Country', p.country)),
+    h('div', null, h('label', {for: 'f-place'}, 'Where do you live? ', h('small', null, 'It decides which law your letters quote.')), place),
+    h('p', null, action('Save', 'main', function () {
+      return api('fdb_setup', {name: val('f-name'), email: val('f-email'), email2: val('f-email2'), city: val('f-city'), region: val('f-region'), country: val('f-country'), place: document.getElementById('f-place').value});
+    }, function (d) { toast('Saved.'); if (d.tell_the_person) { results.drop = d.tell_the_person; render(); } })),
+    results.drop ? note(results.drop, 'good') : null);
+};
+
+function sendItem(item) {
+  var kind = item.label === 'request' ? null : h('span', {class: 'tag'}, item.label.replace(/[-_]/g, ' '));
+  return h('div', {class: 'item'},
+    h('h3', null, item.broker, ' ', kind, ' ', h('span', {class: 'ref'}, item.ref)),
+    h('p', {class: 'soft'}, 'To ', item.to),
+    h('p', null, h('a', {class: 'act main small', href: safeUrl(item.mailto)}, 'Open in my mail app'), h('a', {class: 'act small', href: safeUrl(item.gmail), target: '_blank', rel: 'noopener noreferrer'}, 'Open in Gmail'),
+      copyButton('Copy address', item.to), copyButton('Copy subject', item.subject), copyButton('Copy letter', item.body),
+      action('I sent this', 'small', function () { return api('fdb_mark_sent', {refs: item.ref}); }, function () { toast('Recorded. The clock is running.'); })),
+    item.paste ? h('p', null, h('strong', null, 'This letter is too long for some mail apps to open in one go.'), ' If it opens empty, press Copy letter and paste it in.') : null,
+    h('details', null, h('summary', null, 'Read the letter'), h('pre', null, 'Subject: ' + item.subject + '\n\n' + item.body)));
+}
+
+VIEWS.letters = function () {
+  if (!O.profile) return needYou();
+  var s = O.status;
+  return [
+    card('1. The list of data brokers', s.brokers_known ? s.brokers_known + ' brokers are on your list, ' + s.brokers_with_email + ' of them with a privacy email address. Refresh it now and then: new ones register all the time.' : 'Get the list of companies that registered, in writing, as sellers of people.',
+      action(s.brokers_known ? 'Refresh the list' : 'Get the list', s.brokers_known ? '' : 'main', function () { return api('fdb_import_brokers'); }, function (d) {
+        toast(d['new'] + ' new brokers, from ' + d.from + '.');
+      })),
+    card('2. Write the deletion letters', 'It writes letters for brokers that have not been asked yet. Nothing is sent until you send it.',
+      h('div', {class: 'row'}, field('l-limit', 'How many', '20', {type: 'number', min: '1', max: '200'}), field('l-match', 'Only brokers whose name contains (optional)', '', {placeholder: 'leave empty for all'})),
+      h('p', null, action('Write letters', 'main', function () { return api('fdb_write_letters', {limit: val('l-limit') || '20', match: val('l-match')}); }, function (d) {
+        toast(d.written ? 'Wrote ' + d.written + ' letters. They are below, ready to send.' : 'No new letters to write. Everyone matching has been asked, or the list is empty.', !d.written);
+      }))),
+    card('3. Send them', O.to_send.length ? O.to_send.length + ' emails are waiting. Two free ways to send:' : 'Nothing is waiting to be sent.',
+      O.to_send.length ? [
+        h('h3', null, 'From your own mail, one by one'),
+        h('p', {class: 'soft'}, 'Each button opens a ready letter in your email. Press send there, then press "I sent this" here so the clock starts.'),
+        action('I sent all of them', '', function () { return api('fdb_mark_sent', {refs: 'all'}); }, function (d) { toast(d.marked_sent.length + ' recorded as sent.'); }),
+        h('h3', null, 'Or let the tool send them'),
+        O.smtp_ready ? [h('p', {class: 'soft'}, O.smtp_help),
+          h('div', {class: 'row'}, O.password_set ? h('p', null, 'The app password is already set for this session.') : field('s-pass', 'App password for ' + O.profile.email + ' (not saved)', '', {type: 'password', autocomplete: 'off'}), field('s-limit', 'How many first letters', '20', {type: 'number', min: '1', max: '200'})),
+          h('p', null, action('Send now', 'main', function () {
+            var pass = val('s-pass'); var el = document.getElementById('s-pass'); if (el) el.value = '';
+            return api('send', {password: pass, limit: val('s-limit') || '20'});
+          }, function (d) { toast(d.sent.length ? 'Sent ' + d.sent.length + '. The clock is running. They hate that.' : 'Nothing was waiting to be sent.'); }))]
+          : h('p', {class: 'soft'}, 'The tool does not know your email provider\'s mail server, so use the buttons below instead. ' + O.smtp_help),
+        h('h3', null, 'Waiting to be sent'),
+        O.to_send.map(sendItem)
+      ] : null)
+  ];
+};
+
+VIEWS.replies = function () {
+  if (!O.profile) return needYou();
+  var sent = O.requests.filter(function (r) { return r.state !== 'draft'; });
+  var r = results.reply;
+  return [
+    card('Check my inbox', 'Reads the brokers\' replies straight from your mailbox, the way a mail app does. It only looks and changes nothing there. It needs the same app password as sending, and it is not saved.',
+      O.smtp_ready ? [
+        O.password_set ? null : field('i-pass', 'App password for ' + O.profile.email, '', {type: 'password', autocomplete: 'off'}),
+        h('p', null, action('Check for replies', 'main', function () {
+          var pass = val('i-pass'); var el = document.getElementById('i-pass'); if (el) el.value = '';
+          return api('inbox', {password: pass});
+        }, function (d) { results.inbox = d.replies; render(); }))
+      ] : h('p', {class: 'soft'}, 'The tool does not know your provider\'s mail server, so paste replies below instead.'),
+      results.inbox ? (results.inbox.length ? results.inbox.map(function (x) {
+        return h('div', {class: 'item'}, h('h3', null, x.broker, ' ', h('span', {class: 'tag'}, x.kind)), h('p', null, linkify(x.meaning)), x.answer ? h('p', null, h('strong', null, 'Your answer is written. '), 'It is on the Letters tab, ready to send.') : null);
+      }) : note('No new replies.')) : null),
+    card('A broker answered. What now?', 'Paste what the broker wrote, including the subject line. It tells you what they are up to and writes your answer. Never click links in a broker\'s reply, and never send them ID.',
+      h('div', null, h('label', {for: 'r-ref'}, 'Which request ', h('small', null, '(leave empty if the reply mentions req-...)')),
+        h('select', {id: 'r-ref'}, h('option', {value: ''}, 'Find it in the reply'), sent.map(function (x) { return h('option', {value: x.ref}, x.broker + ' (' + x.ref + ')'); }))),
+      h('div', null, h('label', {for: 'r-text'}, 'Their reply'), h('textarea', {id: 'r-text', placeholder: 'Paste the reply here'})),
+      h('p', null, action('Read it', 'main', function () {
+        var args = {ref: document.getElementById('r-ref').value, text: document.getElementById('r-text').value};
+        return api('fdb_read_reply', args).then(function (d) { d.asked = args; return d; });
+      }, function (d) { results.reply = d; render(); })),
+      r ? [
+        note(r.broker + ': ' + r.meaning, r.kind === 'done' || r.kind === 'no_record' ? 'good' : ''),
+        r.answer ? [h('h3', null, 'Your answer'), h('p', {class: 'soft'}, 'Reply to their email with this text. It is also on the Letters tab, ready to send.'), copyButton('Copy answer', r.answer.body), h('pre', null, r.answer.body)] : null,
+        r.kind === 'unclear' ? [h('h3', null, 'Teach it what this one meant'),
+          h('div', {class: 'row'}, h('div', null, h('label', {for: 't-kind'}, 'It meant'), h('select', {id: 't-kind'}, O.kinds.map(function (k) { return h('option', {value: k}, k.replace(/_/g, ' ')); }))),
+            field('t-phrase', '2 to 12 words copied from the reply', '', {placeholder: 'no names, numbers, addresses or links'})),
+          h('p', null, action('Teach it and read again', '', function () {
+            return api('fdb_teach', {kind: document.getElementById('t-kind').value, phrase: val('t-phrase')}).then(function () { return api('fdb_read_reply', r.asked); });
+          }, function (d) { d.asked = r.asked; results.reply = d; render(); }))] : null
+      ] : null)
+  ];
+};
+
+VIEWS.forms = function () {
+  if (!O.profile) return needYou();
+  var p = O.profile;
+  return card('Brokers that hide behind a web form', 'Some brokers will not act on an email. For those, you fill in their form yourself: open it, pick "delete" and "do not sell or share", paste your details, do their CAPTCHA, submit. Give them only what is here. If a form demands a photo of your ID, close the tab and press "Their form wants my ID": the request carries on without it.',
+    action('Find more form-only brokers', O.forms.length ? '' : 'main', function () { return api('fdb_forms', {limit: 10}); }, function () { toast(O.forms.length + ' forms waiting for you.'); }),
+    O.forms.length ? O.forms.map(function (f) {
+      return h('div', {class: 'item'}, h('h3', null, f.broker, ' ', h('span', {class: 'ref'}, f.ref)),
+        h('p', null, safeUrl(f.url) ? h('a', {class: 'act main small', href: safeUrl(f.url), target: '_blank', rel: 'noopener noreferrer'}, 'Open their form') : 'No web address on record.',
+          copyButton('Copy name', p.name), copyButton('Copy email', p.email), p.email2 ? copyButton('Copy other email', p.email2) : null, O.where ? copyButton('Copy city', O.where) : null, copyButton('Copy request text', f.text)),
+        h('p', null, action('I submitted it', 'small', function () { return api('fdb_mark_sent', {refs: f.ref}); }, function () { toast('Recorded. The clock is running.'); }),
+          action('Their form wants my ID', 'small', function () { return api('fdb_form_demands_id', {ref: f.ref}); }, function (d) { results.noid = d.broker + ': ' + d.meaning; render(); })),
+        h('details', null, h('summary', null, 'Request text'), h('pre', null, f.text)));
+    }) : h('p', {class: 'soft'}, 'No forms waiting.'),
+    results.noid ? note(results.noid) : null);
+};
+
+VIEWS.brokers = function () {
+  if (!O.profile) return needYou();
+  var found = results.find, apps = results.apps;
+  return [
+    card('Look through the list', 'See who is on it before you write to anyone. You decide who gets a letter.',
+      h('div', {class: 'row'}, field('b-text', 'Part of a broker name', results.findText || '')),
+      h('p', null, action('Search', 'main', function () { results.findText = val('b-text'); return api('fdb_find_brokers', {text: results.findText}); }, function (d) { results.find = d; render(); }),
+        action('Never write to these', '', function () { var t = val('b-text'); if (!t) throw new Error('Type a word from their name first.'); return api('fdb_skip_brokers', {text: t}); }, function (d) { toast('Skipping ' + d.brokers.length + ' brokers.'); }),
+        action('Put them back', '', function () { var t = val('b-text'); if (!t) throw new Error('Type a word from their name first.'); return api('fdb_skip_brokers', {text: t, undo: 'yes'}); }, function (d) { toast('No longer skipping ' + d.brokers.length + ' brokers.'); })),
+      found ? [h('p', {class: 'soft'}, found.matching + ' brokers match' + (found.matching > found.brokers.length ? '. Showing the first ' + found.brokers.length + '.' : '.')),
+        h('table', null, h('thead', null, h('tr', null, h('th', null, 'Broker'), h('th', {class: 'wide'}, 'Privacy email'), h('th', null, 'Status'))),
+          h('tbody', null, found.brokers.map(function (b) { return h('tr', null, h('td', null, b.name), h('td', {class: 'wide'}, b.email || 'no email, form only'), h('td', null, b.status)); })))] : null),
+    card('Social media, shops and big tech', 'These are never written to unless you pick one. The letter leaves your account alone and asks about everything else they hold on you.',
+      action('Show them', '', function () { return api('fdb_apps'); }, function (d) { results.apps = d.platforms; render(); }),
+      apps ? (apps.length ? apps.map(function (a) {
+        return h('div', {class: 'item'}, h('h3', null, a.name),
+          h('p', null, safeUrl(a.their_privacy_page) ? h('a', {class: 'act small', href: safeUrl(a.their_privacy_page), target: '_blank', rel: 'noopener noreferrer'}, 'Their privacy page') : null,
+            safeUrl(a.download_your_data_first) ? h('a', {class: 'act small', href: safeUrl(a.download_your_data_first), target: '_blank', rel: 'noopener noreferrer'}, 'Download your data') : null,
+            safeUrl(a.close_your_account_yourself) ? h('a', {class: 'act small', href: safeUrl(a.close_your_account_yourself), target: '_blank', rel: 'noopener noreferrer'}, 'Close your account') : null,
+            /^letters/.test(a.letter) ? action('Write them a letter', 'small', function () { return api('fdb_write_letters', {limit: 1, match: a.name}); }, function (d) { toast(d.written ? 'Letter written. It is on the Letters tab.' : 'They already have a letter from you.'); }) : h('span', {class: 'soft'}, a.letter)));
+      }) : note('None on your list. Refresh the broker list on the Letters tab.')) : null),
+    card('Add a broker by hand', 'Use only a privacy email address published on the broker\'s own website.',
+      h('div', {class: 'row'}, field('a-name', 'Broker name', ''), field('a-email', 'Privacy email', '', {type: 'email'}), field('a-site', 'Website (optional)', '')),
+      h('p', null, action('Add', '', function () { return api('fdb_add_broker', {name: val('a-name'), email: val('a-email'), website: val('a-site')}); }, function () { toast('Added. Write letters on the Letters tab.'); })))
+  ];
+};
+
+VIEWS.all = function () {
+  if (!O.profile) return needYou();
+  var states = {};
+  O.requests.forEach(function (r) { states[r.words] = (states[r.words] || 0) + 1; });
+  var filter = h('input', {id: 'q', placeholder: 'Type part of a broker name', value: results.q || ''});
+  var pick = h('select', {id: 'qs'}, h('option', {value: ''}, 'Every status'), Object.keys(states).sort().map(function (w) { return h('option', {value: w, selected: w === results.qs ? true : null}, w + ' (' + states[w] + ')'); }));
+  var body = h('tbody');
+  function fill() {
+    results.q = filter.value; results.qs = pick.value; body.textContent = '';
+    var want = filter.value.trim().toLowerCase(), shown = 0;
+    O.requests.forEach(function (r) {
+      if (want && r.broker.toLowerCase().indexOf(want) < 0 && r.ref.indexOf(want) < 0) return;
+      if (pick.value && r.words !== pick.value) return;
+      if (++shown > 500) return;
+      body.appendChild(h('tr', null,
+        h('td', null, r.broker, h('br'), h('span', {class: 'ref'}, r.ref)),
+        h('td', null, h('span', {class: 'tag ' + (r.late ? 'late' : r.state === 'done' || r.state === 'no_record' ? 'ok' : '')}, r.late ? 'late: ' + r.words : r.words)),
+        h('td', {class: 'wide'}, r.sent || '-'), h('td', {class: 'wide'}, r.due || '-'),
+        h('td', null, h('details', null, h('summary', null, (r.log[r.log.length - 1] || '').replace(/^\S+\s+/, '')), h('pre', null, r.log.join('\n'))))));
+    });
+    if (!shown) body.appendChild(h('tr', null, h('td', {colspan: '5', class: 'soft'}, 'Nothing matches.')));
+    if (shown > 500) body.appendChild(h('tr', null, h('td', {colspan: '5', class: 'soft'}, 'Showing the first 500. Type a name to narrow it down.')));
+  }
+  filter.addEventListener('input', fill); pick.addEventListener('change', fill); fill();
+  return card('Every request', O.requests.length ? 'Each broker you wrote to, and where it stands. A sent letter is not a deletion: "they say deleted" means the broker said so.' : 'No requests yet. Write letters on the Letters tab.',
+    O.requests.length ? [h('div', {class: 'row'}, h('div', null, h('label', {for: 'q'}, 'Find'), filter), h('div', null, h('label', {for: 'qs'}, 'Status'), pick)),
+      h('table', null, h('thead', null, h('tr', null, h('th', null, 'Broker'), h('th', null, 'Status'), h('th', {class: 'wide'}, 'Sent'), h('th', {class: 'wide'}, 'Deadline'), h('th', null, 'Latest'))), body)] : null,
+    h('p', {class: 'soft'}, 'Your records are kept in ' + O.folder));
+};
+
+function render() {
+  if (!O) return;
+  if (!VIEWS[TAB]) TAB = 'home';
+  renderTabs();
+  var main = document.getElementById('main'), keep = {};
+  // Keep what was typed in a box when the page redraws after an action.
+  main.querySelectorAll('input[id]:not([type=password]),textarea[id],select[id]').forEach(function (el) { keep[el.id] = el.value; });
+  main.textContent = '';
+  add(main, VIEWS[TAB]());
+  Object.keys(keep).forEach(function (id) { var el = document.getElementById(id); if (el && el.id !== 'q' && el.id !== 'qs') el.value = keep[id]; });
+}
+
+refresh();
+})();
+</script>
+</body>
+</html>
+'''
+
+
 # ---------------------------------------------------------------- manual mode, for humans
 
 BANNER = '''
@@ -1274,7 +1820,7 @@ def attempt(action, gap=''):
 
 
 def menu():
-    print(BANNER)
+    print(BANNER + '  Rather click than type? Quit and run: python fuck_data_brokers.py gui\n')
     while True:
         print('\n' + ''.join('  ' + str(number) + '. ' + label + '\n' for number, (_, label, _) in enumerate(MENU, 1)) + '  0. Quit')
         try:
@@ -1311,6 +1857,7 @@ COMMANDS = [
     ('auto', 'the whole routine in one command; put it on a schedule', [('--limit', dict(type=int, default=20, help='how many new letters each run (default 20)')), ('--send', dict(action='store_true', help='also send, using the app password in FDB_SMTP_PASS')), ('--inbox', dict(action='store_true', help='also read replies from your mailbox, with the same app password'))]),
     ('inbox', 'read the brokers\' replies straight from your own mailbox; it only looks', []),
     ('status', 'where things stand', []), ('more', 'free official steps beyond brokers, for where you live', []), ('mcp', 'run as an MCP server for your AI', []),
+    ('gui', 'open it as a page in your browser, on this computer only', [('--port', dict(type=int, default=0, help='the port to use (default: any free one)')), ('--no-browser', dict(action='store_true', help='print the link but do not open it'))]),
 ]
 
 
@@ -1368,6 +1915,8 @@ def main(argv=None):
             stream.reconfigure(errors='replace')
         except (AttributeError, ValueError):
             pass
+    if args.command == 'gui':
+        return gui(args.port, not args.no_browser)
     if args.command in (None, 'mcp', 'update-list'):
         return menu() if not args.command else mcp_serve() if args.command == 'mcp' else do_update_list(args)
     state = load()

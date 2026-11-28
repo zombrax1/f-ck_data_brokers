@@ -55,6 +55,18 @@ The tool is rude about data brokers. The letters are not. They are firm, correct
 
 That is all. No account, no subscription, no AI required.
 
+## Use it in your browser
+
+Rather click than type? Run:
+
+```
+python fuck_data_brokers.py gui
+```
+
+A page opens in your browser with everything from the menu below, as buttons: tell it who you are, get the broker list, write the letters, send them, paste or fetch the replies, fill in the web forms, and a table of every broker you wrote to and where it stands.
+
+It is still the same one file on your computer. The page is served from your own machine at `127.0.0.1` and nothing else can reach it: not another computer, and not another website open in your browser, because only the link the tool prints carries the key that unlocks it. Your app password, if you use one, is passed along for that one send and never saved. Keep the terminal window open while you use the page, and press Ctrl+C there when you are done.
+
 ## Use it without AI
 
 Download `fuck_data_brokers.py`, open a terminal in that folder, and run:
