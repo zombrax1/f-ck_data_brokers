@@ -699,6 +699,97 @@ class Case(unittest.TestCase):
         self.assertEqual(json.loads(call('fdb_status')[1])['requests'], 1)
         self.assertTrue(call('fdb_read_reply', ref='req-nope', text='x')[0])
 
+    def test_the_page_does_everything_the_menu_does_and_never_keeps_the_password(self):
+        with self.assertRaisesRegex(fdb.Oops, 'who you are'):
+            fdb.gui_call('fdb_write_letters', {})
+        self.assertIsNone(fdb.gui_call('overview', {})['profile'], 'a first visit shows an empty page, not an error')
+        fdb.gui_call('fdb_setup', {'name': 'Avery Exampleton', 'email': 'avery@gmail.com', 'city': 'Sampleville', 'region': 'CA', 'country': 'USA', 'place': 'california'})
+        state = fdb.load()
+        fdb.import_registry(state, REGISTRY)
+        fdb.save(state)
+        self.assertEqual(fdb.gui_call('fdb_write_letters', {'limit': '3'})['written'], 3)
+        seen = fdb.gui_call('overview', {})
+        self.assertEqual(len(seen['to_send']), 3)
+        self.assertTrue(seen['smtp_ready'])
+        self.assertTrue(all(item['mailto'].startswith('mailto:') and item['gmail'].startswith('https://mail.google.com/') for item in seen['to_send']))
+        self.assertEqual([row['words'] for row in seen['requests']], ['letter written, not sent'] * 3)
+        with self.assertRaisesRegex(fdb.Oops, 'app password'):
+            fdb.gui_call('send', {'password': ''})
+        with self.assertRaisesRegex(fdb.Oops, 'Unknown'):
+            fdb.gui_call('fdb_nope', {})
+        mail, server, no_wait = self.mail_server()
+        with server, no_wait:
+            self.assertEqual(len(fdb.gui_call('send', {'password': 'app-password-for-test', 'limit': '2'})['sent']), 2)
+        self.assertEqual(mail['login'], ('avery@gmail.com', 'app-password-for-test'))
+        self.assertNotIn('app-password-for-test', Path(self.folder.name, 'state.json').read_text(encoding='utf-8'), 'the password is never saved')
+        seen = fdb.gui_call('overview', {})
+        self.assertEqual(len(seen['to_send']), 1)
+        ref = next(row['ref'] for row in seen['requests'] if row['state'] == 'sent')
+        reply = fdb.gui_call('fdb_read_reply', {'ref': ref, 'text': 'Please send a copy of your passport.'})
+        self.assertEqual(reply['kind'], 'wants_id')
+        self.assertEqual(len(fdb.gui_call('overview', {})['to_send']), 2, 'the answer waits on the page, ready to send')
+        fdb.gui_call('fdb_read_reply', {'ref': ref, 'text': 'Please provide additional information to verify you.'})
+        answers = [item for item in fdb.gui_call('overview', {})['to_send'] if item['ref'] == ref]
+        self.assertEqual(len(answers), 2)
+        self.assertEqual(fdb.gui_call('sent', {'ref': ref, 'label': answers[0]['label']})['marked_sent'], [ref])
+        self.assertEqual([item['label'] for item in fdb.gui_call('overview', {})['to_send'] if item['ref'] == ref], [answers[1]['label']], 'only the email you sent leaves the queue')
+        fdb.gui_call('fdb_setup', {'name': 'Avery Exampleton', 'email': 'avery@example.com', 'place': 'other'})
+        self.assertEqual([fdb.gui_call('overview', {})[key] for key in ('smtp_ready', 'imap_ready')], [False, False])
+        with mock.patch.dict(os.environ, {'FDB_IMAP_HOST': 'imap.example.com'}):
+            self.assertEqual([fdb.gui_call('overview', {})[key] for key in ('smtp_ready', 'imap_ready')], [False, True], 'a mailbox can be read without sending from here')
+
+    def test_only_the_page_this_tool_opened_can_use_it(self):
+        import http.client
+        import threading
+        server = fdb.gui_server()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.assertEqual(server.server_address[0], '127.0.0.1', 'nothing outside this computer can reach it')
+        port, key = server.server_port, server.key
+        host = '127.0.0.1:' + str(port)
+
+        def ask(method, path, body=None, **headers):
+            connection = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+            connection.putrequest(method, path, skip_host=True)
+            for name, value in dict({'Host': host}, **headers).items():
+                connection.putheader(name.replace('_', '-'), value)
+            data = json.dumps(body).encode() if body is not None else b''
+            if body is not None:
+                connection.putheader('Content-Length', str(len(data)))
+            connection.endheaders(data)
+            answer = connection.getresponse()
+            out = (answer.status, dict(answer.getheaders()), answer.read().decode('utf-8'))
+            connection.close()
+            return out
+
+        self.assertEqual(ask('GET', '/')[0], 403, 'no key, no page')
+        self.assertEqual(ask('GET', '/?key=wrong')[0], 403)
+        code, headers, _ = ask('GET', '/?key=' + key)
+        self.assertEqual((code, headers['Location']), (303, '/'), 'the key leaves the address bar at once')
+        self.assertIn('HttpOnly', headers['Set-Cookie'])
+        self.assertIn('SameSite=Strict', headers['Set-Cookie'])
+        cookie = headers['Set-Cookie'].split(';')[0]
+        code, headers, page = ask('GET', '/', Cookie=cookie)
+        self.assertEqual(code, 200)
+        self.assertIn("default-src 'none'", headers['Content-Security-Policy'])
+        self.assertIn("frame-ancestors 'none'", headers['Content-Security-Policy'])
+        self.assertIn(key, page)
+        self.assertNotIn('innerHTML', page, 'what brokers write is shown as text, never run as HTML')
+        self.assertEqual(ask('GET', '/', Cookie=cookie, Host='evil.example.com:' + str(port))[0], 403, 'a website that points its own name at this computer gets nothing')
+        json_key = {'Content_Type': 'application/json', 'X_FDB_Key': key}
+        code, _, text = ask('POST', '/api/overview', {}, **json_key)
+        self.assertEqual(code, 200)
+        self.assertIn('places', json.loads(text))
+        self.assertEqual(ask('POST', '/api/overview', {}, Content_Type='application/json')[0], 403, 'no key, no action')
+        self.assertEqual(ask('POST', '/api/overview', {}, **dict(json_key, Content_Type='text/plain'))[0], 403, 'a plain form from another site cannot pass')
+        self.assertEqual(ask('POST', '/api/overview', {}, Origin='https://evil.example.com', **json_key)[0], 403)
+        self.assertEqual(ask('POST', '/api/overview', {}, Origin='http://' + host, **json_key)[0], 200)
+        code, _, text = ask('POST', '/api/fdb_write_letters', {}, **json_key)
+        self.assertEqual(code, 400)
+        self.assertIn('who you are', json.loads(text)['error'], 'a problem is explained, the server stays up')
+        self.assertEqual(ask('POST', '/api/overview', [1], **json_key)[0], 400)
+
     def test_the_bundled_list_if_present_is_real_and_credited(self):
         if not fdb.BUNDLED_LIST.exists():
             self.skipTest('no bundled list yet')
