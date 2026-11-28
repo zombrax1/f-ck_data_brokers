@@ -793,7 +793,7 @@ NOT_YET = r'\b(?:once|when|after|until|as soon as|if)\b[^,.!?;]*'
 IF_WE_NEED = r'\bif (?:we|they|our team) (?:need|require)s?\b[^,.!?;]*'
 SET_ASIDE = {'done': NOT_YET, 'wants_details': IF_WE_NEED}
 # "We have opted you out of sale; your data has not been deleted" is half an answer, not done.
-NOT_DONE = r'\b(?:(?:has|have) not|hasn\'?t|haven\'?t|was not|were not|will not|won\'?t) (?:yet )?(?:been )?(?:be )?(?:deleted|removed|erased)\b|\b(?:not|cannot|can\'?t|unable to) (?:be )?(?:delete|deleted|remove|removed|erase|erased)\b'
+NOT_DONE = r'\b(?:(?:has|have|had) not|hasn\'?t|haven\'?t|was not|wasn\'?t|were not|weren\'?t|will not|won\'?t|cannot|can\'?t|could not|couldn\'?t|is not|isn\'?t|are not|aren\'?t) (?:yet )?(?:been |be )?(?:deleted|removed|erased)\b|\b(?:we|they) (?:cannot|can\'?t|could not|couldn\'?t|will not|won\'?t|are unable to|were unable to) (?:delete|remove|erase)\b'
 
 
 # The tool rewrites its own rules. A reply it cannot read costs you one line: a few words from it and what they meant.
@@ -821,7 +821,7 @@ def classify(text, learned=()):
         if kind in MEANING and phrase in flat:
             return kind
     for kind, pattern in REPLY_RULES:
-        if kind == 'done' and re.search(NOT_DONE, flat):
+        if kind == 'done' and re.search(NOT_DONE, re.sub(NOT_YET, ' ', flat)):  # a passing "if any data cannot be deleted" is not a refusal
             continue  # they did part of it and said the rest was not done: read on, it is a refusal of that part
         if re.search(pattern, re.sub(SET_ASIDE[kind], ' ', flat) if kind in SET_ASIDE else flat):
             return kind

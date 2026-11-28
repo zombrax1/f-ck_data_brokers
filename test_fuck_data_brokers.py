@@ -996,9 +996,12 @@ class Case(unittest.TestCase):
     def test_half_done_is_not_done(self):
         for text in ('We have opted you out of sale; however your data has not been deleted.',
                      'Your opt-out has been processed. Your information cannot be deleted because we are required to keep it.',
-                     'We have suppressed your profile, but it was not removed from our archive.'):
+                     'We have suppressed your profile, but it was not removed from our archive.',
+                     'We cannot delete your data, but we have opted you out.'):
             self.assertNotEqual(fdb.classify(text), 'done', text)
-        for text in ('Your personal information has been deleted from our systems.', 'We have removed your listing and it will not be sold.'):
+        for text in ('Your personal information has been deleted from our systems.', 'We have removed your listing and it will not be sold.',
+                     'Your personal information has been deleted. Please do not delete this confirmation email.',
+                     'Your personal information has been deleted. If any data cannot be deleted, we will notify you.'):
             self.assertEqual(fdb.classify(text), 'done', text)
 
     def test_a_platform_is_named_in_full_not_by_a_piece_of_its_name(self):
