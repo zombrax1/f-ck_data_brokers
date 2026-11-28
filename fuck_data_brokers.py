@@ -107,7 +107,16 @@ NOTICE_DAYS = 7
 def home():
     path = Path(os.environ.get('FDB_HOME') or Path.home() / '.fuck_data_brokers')
     path.mkdir(parents=True, exist_ok=True)
+    private(path, 0o700)
     return path
+
+
+def private(path, mode=0o600):
+    """Your letters carry your name and email: only you may read them. Windows ignores this; its own folder rights apply."""
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
 
 
 def load():
@@ -122,10 +131,7 @@ def save(state):
     temp = file.with_suffix('.tmp')
     temp.write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding='utf-8')
     os.replace(temp, file)
-    try:
-        os.chmod(file, 0o600)
-    except OSError:
-        pass
+    private(file)
 
 
 def now():
@@ -530,11 +536,13 @@ PAGE = ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="wid
 
 def outbox(name):
     (home() / 'outbox').mkdir(exist_ok=True)
+    private(home() / 'outbox', 0o700)
     return home() / 'outbox' / name
 
 
 def write_page(name, title, heading, intro, cards):
     outbox(name).write_text(PAGE % (title, len(cards), heading, intro, ''.join(cards)) + COPY_SCRIPT, encoding='utf-8')
+    private(outbox(name))
     return str(outbox(name))
 
 
@@ -547,6 +555,7 @@ def make_email(profile, to, subject, body):
 
 def write_draft(profile, to, subject, body, ref, label):
     outbox(ref + '-' + label + '.eml').write_bytes(bytes(make_email(profile, to, subject, body)))
+    private(outbox(ref + '-' + label + '.eml'))
     return str(outbox(ref + '-' + label + '.eml'))
 
 
@@ -636,7 +645,7 @@ def prepare(state, limit=20, match='', forms=False, everything=False):
     for key, broker in sorted(state['brokers'].items(), key=lambda item: item[1]['name'].lower()):
         if len(made) >= limit:
             break
-        if key in asked or key in skipped or want not in broker['name'].lower() or key.startswith('app-') and not want or (broker.get('email') or not form_url(broker) if forms else not broker.get('email')):
+        if key in asked or key in skipped or (not names_platform(want, broker['name']) if key.startswith('app-') else want not in broker['name'].lower()) or (broker.get('email') or not form_url(broker) if forms else not broker.get('email')):
             continue
         ref = new_ref()
         subject, body = (LAW_NAME[law] + ' [' + ref + ']', form_text(profile, law, ref)) if forms else first_letter(profile, broker, law, ref, everything if key.startswith('app-') else None)
@@ -654,6 +663,13 @@ def web_address(value):
     if url and not re.match(r'https?://', url, re.I) and re.match(r'[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}(?:[/?#][^\s"<>]*)?$', url):
         url = 'https://' + url
     return url if re.match(r'https?://[^\s"<>]+$', url, re.I) else ''
+
+
+def names_platform(want, name):
+    """A platform is written to only when you give its name, not a piece of it: "zoom" names Zoom, and "zoominfo" or
+    "inf" do not. A name in brackets or after "and" counts too, so "twitter" names "X (Twitter)" and "link" names "Stripe and Link"."""
+    names = [name] + [part for part in re.split(r'[()]|\s+and\s+', name) if part.strip()]
+    return bool(name_key(want)) and name_key(want) in {name_key(part) for part in names}
 
 
 def form_url(broker):
@@ -776,6 +792,8 @@ NOT_YET = r'\b(?:once|when|after|until|as soon as|if)\b[^,.!?;]*'
 # "We will be in touch if we need any additional information" is not a request for more details.
 IF_WE_NEED = r'\bif (?:we|they|our team) (?:need|require)s?\b[^,.!?;]*'
 SET_ASIDE = {'done': NOT_YET, 'wants_details': IF_WE_NEED}
+# "We have opted you out of sale; your data has not been deleted" is half an answer, not done.
+NOT_DONE = r'\b(?:(?:has|have) not|hasn\'?t|haven\'?t|was not|were not|will not|won\'?t) (?:yet )?(?:been )?(?:be )?(?:deleted|removed|erased)\b|\b(?:not|cannot|can\'?t|unable to) (?:be )?(?:delete|deleted|remove|removed|erase|erased)\b'
 
 
 # The tool rewrites its own rules. A reply it cannot read costs you one line: a few words from it and what they meant.
@@ -803,6 +821,8 @@ def classify(text, learned=()):
         if kind in MEANING and phrase in flat:
             return kind
     for kind, pattern in REPLY_RULES:
+        if kind == 'done' and re.search(NOT_DONE, flat):
+            continue  # they did part of it and said the rest was not done: read on, it is a refusal of that part
         if re.search(pattern, re.sub(SET_ASIDE[kind], ' ', flat) if kind in SET_ASIDE else flat):
             return kind
     return 'unclear'
