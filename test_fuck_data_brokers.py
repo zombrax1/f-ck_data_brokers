@@ -1084,6 +1084,38 @@ class Case(unittest.TestCase):
             names = [str(p.relative_to(root)).replace(os.sep, '/') for p in root.rglob('*') if p.is_file() and '.git/' not in str(p).replace(os.sep, '/') + '/' and '__pycache__' not in p.parts]
         return root, names
 
+    def test_half_done_is_not_done(self):
+        for text in ('We have opted you out of sale; however your data has not been deleted.',
+                     'Your opt-out has been processed. Your information cannot be deleted because we are required to keep it.',
+                     'We have suppressed your profile, but it was not removed from our archive.',
+                     'We cannot delete your data, but we have opted you out.'):
+            self.assertNotEqual(fdb.classify(text), 'done', text)
+        for text in ('Your personal information has been deleted from our systems.', 'We have removed your listing and it will not be sold.',
+                     'Your personal information has been deleted. Please do not delete this confirmation email.',
+                     'Your personal information has been deleted. If any data cannot be deleted, we will notify you.'):
+            self.assertEqual(fdb.classify(text), 'done', text)
+
+    def test_a_platform_is_named_in_full_not_by_a_piece_of_its_name(self):
+        for want, name in (('zoom', 'Zoom'), ('ZOOM', 'Zoom'), ('twitter', 'X (Twitter)'), ('x', 'X (Twitter)'), ('shopify', 'Shop (Shopify)'), ('link', 'Stripe and Link'), ('booking.com', 'Booking.com'), ('Cash App', 'Cash App')):
+            self.assertTrue(fdb.names_platform(want, name), want)
+        for want, name in (('zoominfo', 'Zoom'), ('zoo', 'Zoom'), ('app', 'Cash App'), ('a', 'Adobe'), ('', 'Zoom'), ('goo', 'Google')):
+            self.assertFalse(fdb.names_platform(want, name), want)
+        self.person('eu')
+        fdb.take(self.state, {'app-zoom': {'name': 'Zoom', 'email': 'privacy@zoom.example', 'website': '', 'rights_url': '', 'source': 'platform'},
+                              'ca-9001': {'name': 'ZoomInfo Technologies LLC', 'email': 'privacy@zoominfo.example', 'website': '', 'rights_url': '', 'source': 'california registry'}})
+        self.assertEqual([r['broker'] for r in fdb.prepare(self.state, 5, 'zoominfo')], ['ca-9001'], 'asking for the broker never writes to the platform')
+        self.assertEqual([r['broker'] for r in fdb.prepare(self.state, 5, 'zoom')], ['app-zoom'])
+
+    @unittest.skipIf(os.name == 'nt', 'Windows has its own folder rights')
+    def test_letters_on_disk_are_readable_only_by_you(self):
+        self.person('eu')
+        fdb.take(self.state, {'ca-9002': {'name': 'Some Broker', 'email': 'privacy@broker.example', 'website': '', 'rights_url': '', 'source': 'california registry'}})
+        made = fdb.prepare(self.state, 5)
+        page = fdb.write_send_page(self.state)
+        fdb.save(self.state)
+        for path, mode in ((fdb.home(), 0o700), (fdb.home() / 'outbox', 0o700), (Path(made[0]['draft']), 0o600), (Path(page), 0o600), (fdb.home() / 'state.json', 0o600)):
+            self.assertEqual(path.stat().st_mode & 0o777, mode, str(path.name))
+
     def test_nothing_personal_or_secret_is_in_the_repository(self):
         """Runs on every push. It knows nobody's name: it looks for the shapes that leaks take."""
         root, names = self.repository_files()
