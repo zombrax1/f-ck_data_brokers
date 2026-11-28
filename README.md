@@ -100,7 +100,7 @@ Run it once a week and the whole list is covered in a few months without you thi
 0 9 * * 1  python3 /path/to/fuck_data_brokers.py auto
 ```
 
-The one thing it cannot do for you is read your inbox. When a broker answers, paste the reply into `reply`.
+It can also read the brokers' replies for you. Add `--inbox` and it reads them from your own mailbox, with the same app password, or run `python fuck_data_brokers.py inbox` on its own. It only looks: it opens your inbox read-only, fetches only mail whose subject carries one of your request references, and acts on a reply only when it comes from the broker's own mail domain. Without an app password, paste a reply into `reply` instead.
 
 ## When a broker says "use our form"
 
