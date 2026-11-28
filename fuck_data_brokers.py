@@ -716,6 +716,18 @@ def mark_sent(state, refs):
     return done
 
 
+def letter_sent(state, ref, label):
+    """One email has gone. A first letter starts the clock; a follow-up leaves the queue, and only that one."""
+    if label == 'request':
+        return mark_sent(state, [ref])
+    waiting = state.get('mail', [])
+    state['mail'] = [m for m in waiting if not (m['ref'] == ref and m['label'] == label)]
+    if len(state['mail']) == len(waiting):
+        return []
+    log(state['requests'][ref], label.replace('-', ' ').replace('_', ' ').capitalize() + ' sent.')
+    return [ref]
+
+
 def send_all(state, limit=20, password=None):
     """Send what is waiting: follow-ups first, then first letters, up to the limit. Each one is recorded the moment
     the mail server accepts it and the record is saved, so stopping half way never sends anything twice."""
@@ -724,11 +736,7 @@ def send_all(state, limit=20, password=None):
     items = [i for i in items if i['label'] != 'request'] + [i for i in items if i['label'] == 'request'][:limit]
 
     def accepted(item):
-        if item['label'] == 'request':
-            mark_sent(state, [item['ref']])
-        else:
-            state['mail'] = [m for m in state.get('mail', []) if not (m['ref'] == item['ref'] and m['label'] == item['label'])]
-            log(state['requests'][item['ref']], item['label'].replace('-', ' ').replace('_', ' ').capitalize() + ' sent.')
+        letter_sent(state, item['ref'], item['label'])
         done.append(item['ref'] + (' (' + item['label'] + ')' if item['label'] != 'request' else ''))
         save(state)
 
@@ -1142,14 +1150,26 @@ def overview(state):
         to_send.append(dict(item, mailto=link, paste=paste, gmail=gmail_link(item['to'], item['subject'], item['body'])))
     forms = [{'ref': r['ref'], 'broker': brokers[r['broker']]['name'], 'url': form_url(brokers[r['broker']]), 'text': r['body']} for r in state['requests'].values() if form_waiting(r)]
     return {'profile': profile, 'where': where(profile) if profile else '', 'places': [[key, label] for key, (label, _) in PLACES.items()], 'status': status(state),
-            'requests': rows, 'to_send': to_send, 'forms': forms, 'kinds': [k for k in MEANING if k != 'unclear'], 'smtp_ready': bool(profile and smtp_host(profile)),
+            'requests': rows, 'to_send': to_send, 'forms': forms, 'kinds': [k for k in MEANING if k != 'unclear'], 'smtp_ready': bool(profile and smtp_host(profile)), 'imap_ready': bool(profile and imap_ready(profile)),
             'smtp_help': SMTP_HELP, 'password_set': bool(os.environ.get('FDB_SMTP_PASS')), 'folder': str(home())}
+
+
+def imap_ready(profile):
+    try:
+        return bool(imap_host(profile))
+    except Oops:
+        return False
 
 
 def gui_call(name, args):
     """One click on the page. The answer is what the page shows next."""
     if name == 'overview':
         return overview(load())
+    if name == 'sent':  # "I sent this" on one email: only that one, not every email waiting for the same broker
+        state = load()
+        done = letter_sent(state, str(args.get('ref') or ''), str(args.get('label') or 'request'))
+        save(state)
+        return {'marked_sent': done}
     if name in ('send', 'inbox'):
         password = str(args.get('password') or '') or None
         if not password and not os.environ.get('FDB_SMTP_PASS'):
@@ -1493,7 +1513,7 @@ function sendItem(item) {
     h('p', {class: 'soft'}, 'To ', item.to),
     h('p', null, h('a', {class: 'act main small', href: safeUrl(item.mailto)}, 'Open in my mail app'), h('a', {class: 'act small', href: safeUrl(item.gmail), target: '_blank', rel: 'noopener noreferrer'}, 'Open in Gmail'),
       copyButton('Copy address', item.to), copyButton('Copy subject', item.subject), copyButton('Copy letter', item.body),
-      action('I sent this', 'small', function () { return api('fdb_mark_sent', {refs: item.ref}); }, function () { toast('Recorded. The clock is running.'); })),
+      action('I sent this', 'small', function () { return api('sent', {ref: item.ref, label: item.label}); }, function () { toast('Recorded. The clock is running.'); })),
     item.paste ? h('p', null, h('strong', null, 'This letter is too long for some mail apps to open in one go.'), ' If it opens empty, press Copy letter and paste it in.') : null,
     h('details', null, h('summary', null, 'Read the letter'), h('pre', null, 'Subject: ' + item.subject + '\n\n' + item.body)));
 }
@@ -1536,7 +1556,7 @@ VIEWS.replies = function () {
   var r = results.reply;
   return [
     card('Check my inbox', 'Reads the brokers\' replies straight from your mailbox, the way a mail app does. It only looks and changes nothing there. It needs the same app password as sending, and it is not saved.',
-      O.smtp_ready ? [
+      O.imap_ready ? [
         O.password_set ? null : field('i-pass', 'App password for ' + O.profile.email, '', {type: 'password', autocomplete: 'off'}),
         h('p', null, action('Check for replies', 'main', function () {
           var pass = val('i-pass'); var el = document.getElementById('i-pass'); if (el) el.value = '';

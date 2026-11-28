@@ -728,6 +728,15 @@ class Case(unittest.TestCase):
         reply = fdb.gui_call('fdb_read_reply', {'ref': ref, 'text': 'Please send a copy of your passport.'})
         self.assertEqual(reply['kind'], 'wants_id')
         self.assertEqual(len(fdb.gui_call('overview', {})['to_send']), 2, 'the answer waits on the page, ready to send')
+        fdb.gui_call('fdb_read_reply', {'ref': ref, 'text': 'Please provide additional information to verify you.'})
+        answers = [item for item in fdb.gui_call('overview', {})['to_send'] if item['ref'] == ref]
+        self.assertEqual(len(answers), 2)
+        self.assertEqual(fdb.gui_call('sent', {'ref': ref, 'label': answers[0]['label']})['marked_sent'], [ref])
+        self.assertEqual([item['label'] for item in fdb.gui_call('overview', {})['to_send'] if item['ref'] == ref], [answers[1]['label']], 'only the email you sent leaves the queue')
+        fdb.gui_call('fdb_setup', {'name': 'Avery Exampleton', 'email': 'avery@example.com', 'place': 'other'})
+        self.assertEqual([fdb.gui_call('overview', {})[key] for key in ('smtp_ready', 'imap_ready')], [False, False])
+        with mock.patch.dict(os.environ, {'FDB_IMAP_HOST': 'imap.example.com'}):
+            self.assertEqual([fdb.gui_call('overview', {})[key] for key in ('smtp_ready', 'imap_ready')], [False, True], 'a mailbox can be read without sending from here')
 
     def test_only_the_page_this_tool_opened_can_use_it(self):
         import http.client
