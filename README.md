@@ -65,6 +65,8 @@ python fuck_data_brokers.py gui
 
 A page opens in your browser with everything from the menu below, as buttons: tell it who you are, get the broker list, write the letters, send them, paste or fetch the replies, fill in the web forms, and a table of every broker you wrote to and where it stands.
 
+The **Am I listed?** tab links to the big people-search sites, so you can look yourself and ask the ones that show you to take it down. You mark each one found, not found or removal asked, and it shows up with the rest of your progress. The tool never searches those sites for you and never sends them anything.
+
 It is still the same one file on your computer. The page is served from your own machine at `127.0.0.1` and nothing else can reach it: not another computer, and not another website open in your browser, because only the link the tool prints carries the key that unlocks it. Your app password, if you use one, is passed along for that one send and never saved. Keep the terminal window open while you use the page, and press Ctrl+C there when you are done.
 
 ## Use it without AI

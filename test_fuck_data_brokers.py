@@ -790,6 +790,35 @@ class Case(unittest.TestCase):
         self.assertIn('who you are', json.loads(text)['error'], 'a problem is explained, the server stays up')
         self.assertEqual(ask('POST', '/api/overview', [1], **json_key)[0], 400)
 
+    def test_you_check_people_search_sites_yourself_and_the_tool_only_gives_links(self):
+        with self.assertRaisesRegex(fdb.Oops, 'who you are'):
+            fdb.people_search(self.state)
+        fdb.set_profile(self.state, 'Avery Q. Exampleton', 'avery@example.com', 'Sampleville', 'CA', 'USA', 'other')
+        sites = fdb.people_search(self.state)
+        self.assertEqual(len(sites), len(fdb.PEOPLE_SEARCH))
+        self.assertEqual({site['status'] for site in sites}, {'unchecked'})
+        for site in sites:
+            for link in (site['site'], site['search'], site['opt_out']):
+                self.assertTrue(link == '' or link.startswith('https://'), link)
+            self.assertNotIn('Sampleville', site['search'], 'a search link carries the name and nothing else')
+            self.assertNotIn('example.com', site['search'].replace(site['site'], ''))
+        self.assertEqual(next(site for site in sites if site['key'] == 'spokeo')['search'], 'https://www.spokeo.com/Avery-Exampleton')
+        self.assertEqual(fdb.mark_listed(self.state, 'Spokeo', 'found')['words'], 'found me')
+        fdb.mark_listed(self.state, 'whitepages', 'not_found')
+        fdb.mark_listed(self.state, 'radaris', 'removal')
+        with self.assertRaises(fdb.Oops):
+            fdb.mark_listed(self.state, 'nowhere', 'found')
+        with self.assertRaises(fdb.Oops):
+            fdb.mark_listed(self.state, 'spokeo', 'maybe')
+        self.assertEqual(fdb.status(self.state)['people_search'], {'not checked': len(sites) - 3, 'found me': 1, 'not found': 1, 'removal asked': 1})
+        fdb.mark_listed(self.state, 'radaris', 'unchecked')
+        self.assertNotIn('radaris', self.state['listed'])
+        fdb.save(self.state)
+        listed = fdb.gui_call('overview', {})['listed']
+        self.assertEqual({site['key']: site['status'] for site in listed if site['status'] != 'unchecked'}, {'spokeo': 'found', 'whitepages': 'not_found'})
+        self.assertEqual(fdb.gui_call('fdb_mark_listed', {'site': 'spokeo', 'status': 'removal'})['status'], 'removal')
+        self.assertEqual(len(fdb.call_tool('fdb_people_search', {})['sites']), len(sites))
+
     def test_the_bundled_list_if_present_is_real_and_credited(self):
         if not fdb.BUNDLED_LIST.exists():
             self.skipTest('no bundled list yet')
