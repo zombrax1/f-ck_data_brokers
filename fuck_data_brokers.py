@@ -1025,6 +1025,58 @@ def routine(state, limit=20, send=False, read=False):
     return done
 
 
+# People-search sites: the ones that show your name, address and relatives to anyone who types your name in.
+# The tool never searches them and never sends them anything. It gives you the links; you look, and you say what you saw.
+# Each opt-out page below was read on the site itself, or appears the same in the public opt-out list at
+# https://github.com/yaelwrites/Big-Ass-Data-Broker-Opt-Out-List , in November 2026. A site whose opt-out page could not be
+# confirmed has none here, and the page says to look for it on their site. Only Spokeo is known to take a name in its address;
+# for the others you type the name yourself.
+PEOPLE_SEARCH = [
+    ('spokeo', 'Spokeo', 'https://www.spokeo.com', 'https://www.spokeo.com/{first}-{last}', 'https://www.spokeo.com/optout'),
+    ('whitepages', 'Whitepages', 'https://www.whitepages.com', '', 'https://www.whitepages.com/suppression_requests'),
+    ('truepeoplesearch', 'TruePeopleSearch', 'https://www.truepeoplesearch.com', '', 'https://www.truepeoplesearch.com/removal'),
+    ('fastpeoplesearch', 'FastPeopleSearch', 'https://www.fastpeoplesearch.com', '', ''),
+    ('beenverified', 'BeenVerified', 'https://www.beenverified.com', '', 'https://www.beenverified.com/app/optout/search'),
+    ('peoplefinders', 'PeopleFinders', 'https://www.peoplefinders.com', '', 'https://www.peoplefinders.com/opt-out'),
+    ('intelius', 'Intelius and its sister sites', 'https://www.intelius.com', '', 'https://suppression.peopleconnect.us/login'),
+    ('truthfinder', 'TruthFinder', 'https://www.truthfinder.com', '', 'https://www.truthfinder.com/opt-out/'),
+    ('radaris', 'Radaris', 'https://radaris.com', '', ''),
+    ('mylife', 'MyLife', 'https://www.mylife.com', '', ''),
+    ('nuwber', 'Nuwber', 'https://nuwber.com', '', 'https://nuwber.com/removal/link'),
+    ('thatsthem', 'ThatsThem', 'https://thatsthem.com', '', 'https://thatsthem.com/optout'),
+    ('usphonebook', 'USPhoneBook', 'https://www.usphonebook.com', '', 'https://www.usphonebook.com/opt-out/'),
+    ('searchpeoplefree', 'SearchPeopleFree', 'https://www.searchpeoplefree.com', '', 'https://www.searchpeoplefree.com/opt-out'),
+    ('peoplesearchnow', 'PeopleSearchNow', 'https://www.peoplesearchnow.com', '', 'https://www.peoplesearchnow.com/opt-out'),
+    ('cyberbackgroundchecks', 'CyberBackgroundChecks', 'https://www.cyberbackgroundchecks.com', '', 'https://www.cyberbackgroundchecks.com/removal'),
+    ('clustrmaps', 'ClustrMaps', 'https://clustrmaps.com', '', 'https://clustrmaps.com/bl/opt-out'),
+]
+LISTED_WORDS = {'unchecked': 'not checked', 'found': 'found me', 'not_found': 'not found', 'removal': 'removal asked'}
+
+
+def people_search(state):
+    """Where to look yourself, and what you saw there. A search link carries only your name, and only where the site takes one."""
+    parts, seen = need_profile(state)['name'].split(), state.get('listed', {})
+    first, last = urllib.parse.quote(parts[0]), urllib.parse.quote(parts[-1])
+    return [{'key': key, 'name': name, 'site': home, 'search': search.format(first=first, last=last) if search else '', 'opt_out': opt_out,
+             'status': seen.get(key, {}).get('status', 'unchecked'), 'words': LISTED_WORDS[seen.get(key, {}).get('status', 'unchecked')], 'day': seen.get(key, {}).get('day', '')}
+            for key, name, home, search, opt_out in PEOPLE_SEARCH]
+
+
+def mark_listed(state, site, seen):
+    """Record what you saw on a people-search site: found, not_found, removal (you asked them to take it down) or unchecked."""
+    site, seen = str(site).strip().lower(), str(seen).strip().lower()
+    if site not in [entry[0] for entry in PEOPLE_SEARCH]:
+        raise Oops('Not a site on the list: ' + site + '. Use one of: ' + ', '.join(entry[0] for entry in PEOPLE_SEARCH) + '.')
+    if seen not in LISTED_WORDS:
+        raise Oops('Say one of: ' + ', '.join(LISTED_WORDS) + '.')
+    listed = state.setdefault('listed', {})
+    if seen == 'unchecked':
+        listed.pop(site, None)
+    else:
+        listed[site] = {'status': seen, 'day': day(now())}
+    return {'site': site, 'status': seen, 'words': LISTED_WORDS[seen]}
+
+
 STATE_WORDS = {'id_wall': 'their only form demands ID', 'form': 'they want their form filled in', 'draft': 'letter written, not sent', 'sent': 'sent, waiting', 'acknowledged': 'they said "received"', 'answered': 'you answered their excuse',
                'refused': 'refused twice', 'bounced': 'their address is dead', 'done': 'they say deleted', 'no_record': 'they hold nothing'}
 
@@ -1037,6 +1089,7 @@ def status(state):
     return {'you': (state['profile'] or {}).get('name', ''), 'brokers_known': len(brokers), 'brokers_with_email': sum(1 for b in brokers.values() if b.get('email')),
             'requests': len(state['requests']), 'by_state': {STATE_WORDS[k]: v for k, v in sorted(counts.items())},
             'overdue': sum(1 for r in state['requests'].values() if r['state'] in ('sent', 'acknowledged', 'answered') and r['due_at'] and r['due_at'] < now()),
+            'people_search': {LISTED_WORDS[key]: sum(1 for entry in PEOPLE_SEARCH if state.get('listed', {}).get(entry[0], {}).get('status', 'unchecked') == key) for key in LISTED_WORDS},
             'note': 'A sent letter is not a deletion. "Done" means the broker said so.'}
 
 
@@ -1062,6 +1115,8 @@ TOOLS = [
     ('fdb_more', 'Free official steps beyond data brokers for where the person lives: do-not-call lists, credit freezes and the like. Each was read on the official page it links to. Tell the person about them; do none of them yourself.', {}, []),
     ('fdb_apps', 'Social media, shops and big tech, with each company\'s own privacy, data download and account deletion pages. These are never written to unless the person names one: then call fdb_write_letters with match. That letter leaves the person\'s account alone. You cannot ask for an account to be deleted; only the person can.', {'text': 'Part of a company name; leave out for all'}, []),
     ('fdb_chase', 'Write reminders for brokers past their deadline, and list where to complain about the ones that refused twice.', {}, []),
+    ('fdb_people_search', 'The big people-search sites, each with a link to look the person up and the page to ask for removal, and what the person saw there. Give the person the links. Never search these sites yourself and never type the person\'s details into them; the person looks and tells you.', {}, []),
+    ('fdb_mark_listed', 'Record what the person saw on one people-search site.', {'site': 'The site key from fdb_people_search', 'status': 'One of: ' + ', '.join(LISTED_WORDS)}, ['site', 'status']),
 ]
 
 
@@ -1081,7 +1136,7 @@ def call_tool(name, args):
         'fdb_mark_sent': lambda: {'marked_sent': record_sent(state, [r.strip() for r in str(args.get('refs', '')).split(',') if r.strip()])},
         'fdb_read_reply': lambda: read_reply(state, str(args.get('ref', '')).strip(), args.get('text', '')),
         'fdb_routine': lambda: routine(state, int(args.get('limit') or 20)), 'fdb_chase': lambda: {**chase(state), 'send_page': write_send_page(state)},
-        'fdb_more': lambda: {'steps': more(state)}, 'fdb_apps': lambda: {'platforms': apps(state, args.get('text', ''))}, 'fdb_teach': lambda: teach(state, str(args.get('kind', '')).strip(), args.get('phrase', '')),
+        'fdb_more': lambda: {'steps': more(state)}, 'fdb_people_search': lambda: {'sites': people_search(state)}, 'fdb_mark_listed': lambda: mark_listed(state, args.get('site', ''), args.get('status', '')), 'fdb_apps': lambda: {'platforms': apps(state, args.get('text', ''))}, 'fdb_teach': lambda: teach(state, str(args.get('kind', '')).strip(), args.get('phrase', '')),
     }
     if name in simple:
         out = simple[name]()
@@ -1151,7 +1206,7 @@ def mcp_serve():
 # Everything the page can do is a tool the AI already has, except sending and reading the mailbox: those take the
 # app password, which the page hands over for that one request and which is never saved.
 GUI_TOOLS = {'fdb_status', 'fdb_setup', 'fdb_import_brokers', 'fdb_add_broker', 'fdb_find_brokers', 'fdb_skip_brokers', 'fdb_write_letters', 'fdb_forms', 'fdb_form_demands_id',
-             'fdb_mark_sent', 'fdb_read_reply', 'fdb_routine', 'fdb_teach', 'fdb_more', 'fdb_apps', 'fdb_chase'}
+             'fdb_mark_sent', 'fdb_read_reply', 'fdb_routine', 'fdb_teach', 'fdb_more', 'fdb_apps', 'fdb_chase', 'fdb_people_search', 'fdb_mark_listed'}
 GUI_LIMIT = 1 << 20  # a pasted reply is a few kilobytes; nothing the page sends comes near this
 
 
@@ -1171,7 +1226,7 @@ def overview(state):
     forms = [{'ref': r['ref'], 'broker': brokers[r['broker']]['name'], 'url': form_url(brokers[r['broker']]), 'text': r['body']} for r in state['requests'].values() if form_waiting(r)]
     return {'profile': profile, 'where': where(profile) if profile else '', 'places': [[key, label] for key, (label, _) in PLACES.items()], 'status': status(state),
             'requests': rows, 'to_send': to_send, 'forms': forms, 'kinds': [k for k in MEANING if k != 'unclear'], 'smtp_ready': bool(profile and smtp_host(profile)), 'imap_ready': bool(profile and imap_ready(profile)),
-            'smtp_help': SMTP_HELP, 'password_set': bool(os.environ.get('FDB_SMTP_PASS')), 'folder': str(home())}
+            'smtp_help': SMTP_HELP, 'listed': people_search(state) if profile else [], 'password_set': bool(os.environ.get('FDB_SMTP_PASS')), 'folder': str(home())}
 
 
 def imap_ready(profile):
@@ -1385,7 +1440,7 @@ details summary{cursor:pointer;color:var(--soft)}
 'use strict';
 var KEY = document.querySelector('meta[name="fdb-key"]').content;
 var O = null, TAB = 'home', results = {};
-var TABS = [['home', 'Start'], ['you', 'About you'], ['letters', 'Letters'], ['replies', 'Replies'], ['forms', 'Web forms'], ['brokers', 'Brokers'], ['all', 'Every request']];
+var TABS = [['home', 'Start'], ['you', 'About you'], ['letters', 'Letters'], ['replies', 'Replies'], ['forms', 'Web forms'], ['brokers', 'Brokers'], ['listed', 'Am I listed?'], ['all', 'Every request']];
 try { TAB = sessionStorage.getItem('fdb-tab') || TAB; } catch (e) {}
 
 // Every piece of text goes in as text, never as HTML: broker names come from public registries and replies from brokers.
@@ -1479,14 +1534,15 @@ VIEWS.home = function () {
     [s.requests > 0, 'Write the deletion letters', 'letters'],
     [s.requests > 0 && !O.to_send.length, 'Send them', 'letters'],
     [false, 'When a broker answers, check your replies', 'replies'],
-    [false, 'Now and then, chase the quiet ones', 'home']
+    [false, 'Now and then, chase the quiet ones', 'home'],
+    [O.listed.length > 0 && O.listed.every(function (x) { return x.status !== 'unchecked'; }), 'Check if people-search sites show you', 'listed']
   ];
   var next = steps.filter(function (x) { return !x[0]; })[0];
   return [
     card(O.profile ? 'Hello, ' + O.profile.name.split(' ')[0] : 'Welcome', 'Data brokers are companies that collect and sell details about people. This page writes them legal letters asking them to delete you, keeps track of what they answer, and chases the ones that stall.',
       h('div', {class: 'stats'},
         [[s.brokers_known, 'brokers on the list'], [s.requests, 'requests made'], [O.to_send.length, 'emails waiting to be sent'], [O.forms.length, 'web forms waiting for you'],
-         [n('they say deleted') + n('they hold nothing'), 'say deleted or hold nothing'], [s.overdue, 'past their deadline']].map(function (x) { return h('div', {class: 'stat'}, h('b', null, x[0]), h('span', null, x[1])); })),
+         [n('they say deleted') + n('they hold nothing'), 'say deleted or hold nothing'], [s.overdue, 'past their deadline'], [(s.people_search || {})['found me'] || 0, 'people-search sites showing you']].map(function (x) { return h('div', {class: 'stat'}, h('b', null, x[0]), h('span', null, x[1])); })),
       h('h3', null, 'What to do'),
       h('ol', {class: 'steps'}, steps.map(function (x) { return h('li', {class: x[0] ? 'done' : ''}, h('a', {href: '#', on: {click: function (e) { e.preventDefault(); go(x[2]); }}}, x[1])); })),
       next && O.profile ? h('p', null, 'Next: ', h('strong', null, next[1]), '.') : null,
@@ -1650,6 +1706,40 @@ VIEWS.brokers = function () {
   ];
 };
 
+var LISTED = [['unchecked', 'Not checked'], ['found', 'Found me'], ['not_found', 'Not found'], ['removal', 'Removal asked']];
+
+function listedSummary() {
+  var count = {};
+  O.listed.forEach(function (x) { count[x.status] = (count[x.status] || 0) + 1; });
+  return LISTED.map(function (x) { return h('div', {class: 'stat'}, h('b', null, count[x[0]] || 0), h('span', null, x[1].toLowerCase())); });
+}
+
+VIEWS.listed = function () {
+  if (!O.profile) return needYou();
+  var name = O.profile.name;
+  return [
+    card('Check if people-search sites show you', 'People-search sites show anyone who types in your name where you live, your phone number and your relatives. Look yourself, then say what you found. These sites mostly list people who live in the US, so you may well not be there.',
+      h('div', {class: 'stats'}, listedSummary()),
+      note('This tool never searches these sites for you and never sends them anything. When you open a search, that site sees the name you searched for, as it would if you typed it in. Give them nothing more than they ask for to remove you, and never a photo of your ID.')),
+    card('The sites', null, O.listed.map(function (x) {
+      var pick = h('select', {'aria-label': 'What you found on ' + x.name}, LISTED.map(function (o) { return h('option', {value: o[0], selected: o[0] === x.status ? true : null}, o[1]); }));
+      pick.addEventListener('change', function () {
+        pick.disabled = true;
+        api('fdb_mark_listed', {site: x.key, status: pick.value}).then(refresh, function (e) { toast(e.message, true); pick.disabled = false; });
+      });
+      return h('div', {class: 'item'},
+        h('h3', null, x.name, ' ', h('span', {class: 'tag ' + (x.status === 'found' ? 'late' : x.status === 'not_found' || x.status === 'removal' ? 'ok' : '')}, x.words), x.day ? h('span', {class: 'ref'}, ' ' + x.day) : null),
+        h('p', null,
+          safeUrl(x.search) ? h('a', {class: 'act main small', href: safeUrl(x.search), target: '_blank', rel: 'noopener noreferrer'}, 'Search for my name')
+            : h('a', {class: 'act main small', href: safeUrl(x.site), target: '_blank', rel: 'noopener noreferrer'}, 'Open their site'),
+          safeUrl(x.search) ? null : copyButton('Copy my name', name),
+          safeUrl(x.opt_out) ? h('a', {class: 'act small', href: safeUrl(x.opt_out), target: '_blank', rel: 'noopener noreferrer'}, 'Ask them to remove me') : h('span', {class: 'soft'}, 'Removal page: look for "Do not sell" or "Opt out" at the bottom of their site.')),
+        h('div', null, h('label', null, 'What did you find?'), pick));
+    })),
+    card(null, null, h('p', {class: 'soft'}, 'Found yourself? Press "Ask them to remove me", follow their steps, then set it to "Removal asked". Look again in a few weeks and set it to "Not found" once you are gone. Many of these sites are also registered data brokers, so your deletion letters reach them too.'))
+  ];
+};
+
 VIEWS.all = function () {
   if (!O.profile) return needYou();
   var states = {};
@@ -1678,6 +1768,15 @@ VIEWS.all = function () {
     O.requests.length ? [h('div', {class: 'row'}, h('div', null, h('label', {for: 'q'}, 'Find'), filter), h('div', null, h('label', {for: 'qs'}, 'Status'), pick)),
       h('table', null, h('thead', null, h('tr', null, h('th', null, 'Broker'), h('th', null, 'Status'), h('th', {class: 'wide'}, 'Sent'), h('th', {class: 'wide'}, 'Deadline'), h('th', null, 'Latest'))), body)] : null,
     h('p', {class: 'soft'}, 'Your records are kept in ' + O.folder));
+};
+var allRequests = VIEWS.all;
+VIEWS.all = function () {
+  if (!O.profile) return needYou();
+  var checked = O.listed.filter(function (x) { return x.status !== 'unchecked'; });
+  return [allRequests(), card('People-search sites', checked.length ? 'What you found when you looked yourself.' : 'Not checked yet. See the "Am I listed?" tab.',
+    h('div', {class: 'stats'}, listedSummary()),
+    checked.length ? h('table', null, h('thead', null, h('tr', null, h('th', null, 'Site'), h('th', null, 'What you found'), h('th', null, 'When'))),
+      h('tbody', null, checked.map(function (x) { return h('tr', null, h('td', null, x.name), h('td', null, h('span', {class: 'tag ' + (x.status === 'found' ? 'late' : 'ok')}, x.words)), h('td', null, x.day)); }))) : null)];
 };
 
 function render() {
